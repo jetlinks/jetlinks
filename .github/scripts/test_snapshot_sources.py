@@ -4,12 +4,14 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from snapshot_sources import BRANCH, MODULES, PARENT, reactor, resolve, verify_publication
+from snapshot_sources import BRANCH, RELEASE_BRANCHES, MODULES, PARENT, reactor, resolve, verify_publication
 
 
 class SourceContractTest(unittest.TestCase):
     def setUp(self):
         self.heads = {repo: str(i) * 40 for i, repo in enumerate(sorted({PARENT, *MODULES.values()}), 1)}
+        self.branch_heads = {BRANCH: self.heads, '1.3.3':
+            {repo: chr(97 + i) * 40 for i, repo in enumerate(sorted(self.heads))}}
         self.calls = []
         self.status = 'ahead'
 
@@ -17,8 +19,8 @@ class SourceContractTest(unittest.TestCase):
         self.calls.append(path)
         if '/compare/' in path:
             return {'status': self.status}
-        repo = path.removeprefix('repos/').split('/git/ref/')[0]
-        return {'object': {'sha': self.heads[repo]}}
+        repo, branch = path.removeprefix('repos/').split('/git/ref/heads/')
+        return {'object': {'sha': self.branch_heads[branch][repo]}}
 
     def test_old_notification_selects_all_current_heads(self):
         old = 'a' * 40
@@ -50,24 +52,40 @@ class SourceContractTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 resolve('jetlinks/jetlinks-core', 'a'*40, BRANCH, self.get)
 
+    def test_each_release_selects_only_its_own_heads(self):
+        for branch in RELEASE_BRANCHES:
+            with self.subTest(branch=branch):
+                self.calls.clear()
+                manifest = resolve(source_ref=branch, get=self.get, workflow_ref=branch)
+                self.assertEqual(manifest['branch'], branch)
+                self.assertEqual(manifest['parent']['sha'], self.branch_heads[branch][PARENT])
+                self.assertEqual({m['repository']: m['sha'] for m in manifest['modules']},
+                                 {repo: sha for repo, sha in self.branch_heads[branch].items() if repo != PARENT})
+                self.assertTrue(all(path.endswith('/heads/' + branch) for path in self.calls))
+
+    def test_notification_cannot_change_the_workflow_release(self):
+        with self.assertRaises(ValueError):
+            resolve(PARENT, 'a' * 40, '1.3.3', self.get, workflow_ref=BRANCH)
+        self.assertEqual(self.calls, [])
+
 
 class ReactorContractTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        self.root.joinpath('pom.xml').write_text('<project><artifactId>jetlinks</artifactId><version>1.3.3-SNAPSHOT</version><modules><module>core</module></modules></project>')
+        self.root.joinpath('pom.xml').write_text('<project><artifactId>jetlinks</artifactId><version>1.3.4-SNAPSHOT</version><modules><module>core</module></modules></project>')
         self.root.joinpath('core').mkdir()
         self.module = self.root/'core/pom.xml'
-        self.module.write_text('<project><parent><artifactId>jetlinks</artifactId><version>1.3.3-SNAPSHOT</version></parent><artifactId>core</artifactId></project>')
+        self.module.write_text('<project><parent><artifactId>jetlinks</artifactId><version>1.3.4-SNAPSHOT</version></parent><artifactId>core</artifactId></project>')
 
     def test_only_declared_reactor_modules_are_validated(self):
         self.root.joinpath('example').mkdir()
         self.root.joinpath('example/pom.xml').write_text('not a reactor POM')
-        self.assertEqual(reactor(self.root), {'version': '1.3.3-SNAPSHOT', 'artifacts': ['core', 'jetlinks']})
+        self.assertEqual(reactor(self.root), {'version': '1.3.4-SNAPSHOT', 'artifacts': ['core', 'jetlinks']})
 
     def test_cross_release_parent_or_project_version_is_rejected(self):
-        self.module.write_text(self.module.read_text().replace('1.3.3-SNAPSHOT', '2.21.0-SNAPSHOT'))
+        self.module.write_text(self.module.read_text().replace('1.3.4-SNAPSHOT', '2.21.0-SNAPSHOT'))
         with self.assertRaises(ValueError):
             reactor(self.root)
         self.root.joinpath('pom.xml').write_text('<project><artifactId>jetlinks</artifactId><version>2.21.0-SNAPSHOT</version></project>')
@@ -81,14 +99,24 @@ class ReactorContractTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             reactor(self.root)
 
+    def test_maintenance_reactor_requires_its_exact_coordinate(self):
+        with self.assertRaises(ValueError):
+            reactor(self.root, '1.3.3')
+        for pom in [self.root / 'pom.xml', self.module]:
+            pom.write_text(pom.read_text().replace('1.3.4-SNAPSHOT', '1.3.3-SNAPSHOT'))
+        self.assertEqual(reactor(self.root, '1.3.3')['version'], '1.3.3-SNAPSHOT')
+        with self.assertRaises(ValueError):
+            reactor(self.root, BRANCH)
+
     def test_publication_requires_success_and_every_correct_coordinate(self):
         manifest = {'reactor': reactor(self.root)}
         log = self.root/'deploy.log'
-        def upload(artifact, version='1.3.3-SNAPSHOT'):
+        def upload(artifact, version='1.3.4-SNAPSHOT'):
             return f'Uploaded to snapshots: https://nexus.jetlinks.cn/snapshots/org/jetlinks/{artifact}/{version}/{artifact}.pom\n'
         for text in ['BUILD SUCCESS\n', 'BUILD SUCCESS\n'+upload('jetlinks'),
                      'BUILD SUCCESS\n'+upload('jetlinks')+upload('core', '2.21.0-SNAPSHOT'),
-                     'BUILD FAILURE\n'+upload('jetlinks')+upload('core')]:
+                     'BUILD FAILURE\n'+upload('jetlinks')+upload('core'),
+                     'BUILD SUCCESS\n'+upload('jetlinks', '1.3.3-SNAPSHOT')+upload('core', '1.3.3-SNAPSHOT')]:
             log.write_text(text)
             with self.assertRaises(ValueError):
                 verify_publication(copy.deepcopy(manifest), log)
